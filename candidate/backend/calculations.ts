@@ -29,6 +29,8 @@ export function filterNewSegments(
     return segments;
   }
 
+  // Strict > : a segment at exactly the same instant as lastSettledAt is dropped.
+  // Rare, but it can underpay if clocks line up — worth a policy or a tie-break.
   return segments.filter(
     (segment) => new Date(segment.createdAt) > new Date(lastSettledAt)
   );

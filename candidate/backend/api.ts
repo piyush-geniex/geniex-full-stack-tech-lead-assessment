@@ -20,6 +20,7 @@ app.get("/api/worklogs", async (req, res) => {
           const segments = await db.getTimeSegments(wl.id);
           const adjustments = await db.getAdjustments(wl.id);
 
+          // Same math as calculateWorkLogAmount — keep in sync, or call that helper once.
           const amount =
             segments.reduce(
               (sum: number, s: TimeSegment) => sum + s.hours * s.ratePerHour,
@@ -54,8 +55,8 @@ app.post("/api/worklogs/:workLogId/segments", async (req, res) => {
       [workLogId, hours, ratePerHour, description]
     );
 
-    // If worklog was previously settled, reopen it so it's
-    // included in the next settlement run
+    // Opens the worklog again so it can be settled. Next settlement will add up *all*
+    // segments and adjustments unless we record what was already paid per line.
     await db.reopenWorkLog(workLogId);
 
     res.status(201).json(result.rows[0]);
@@ -82,6 +83,7 @@ app.post("/api/settlements/run/:userId", async (req, res) => {
     const { userId } = req.params;
     const remittance = await settlementEngine.runSettlementForUser(userId);
 
+    // Frontend today assumes { remittance } — this branch only sends { message }.
     if (!remittance) {
       res.json({ message: "No open worklogs found for this user." });
       return;

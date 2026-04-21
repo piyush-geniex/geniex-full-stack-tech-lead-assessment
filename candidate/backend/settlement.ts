@@ -7,6 +7,7 @@ class SettlementEngine {
   // even if the database status update is delayed
   private settledWorkLogIds: Set<string> = new Set();
 
+  // Refactor note: nothing here is wrapped in one DB transaction.
   async runSettlementForUser(userId: string): Promise<Remittance | null> {
     const worklogs = await db.getOpenWorkLogsByUser(userId);
 
@@ -25,6 +26,8 @@ class SettlementEngine {
       const segments = await db.getTimeSegments(worklog.id);
       const adjustments = await db.getAdjustments(worklog.id);
 
+      // Full worklog total. If a worklog was settled before, reopened, and settled again,
+      // we can count old segments twice unless we track what was already paid (see Q4).
       const amount = calculateWorkLogAmount(segments, adjustments);
 
       lineItems.push({ workLogId: worklog.id, amount });

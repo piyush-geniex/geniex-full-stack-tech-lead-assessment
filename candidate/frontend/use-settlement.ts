@@ -45,6 +45,7 @@ export function useSettlement(userId: string) {
     setError(null);
 
     try {
+      // POST only sends userId — can cause confusion if the user clicks multiple times.
       const result = await runSettlement(userId);
 
       setSettlementResult({
@@ -52,7 +53,7 @@ export function useSettlement(userId: string) {
         totalAmount: result.remittance.totalAmount,
       });
 
-      // Clear worklogs from local state so the UI reflects the settlement
+      // Clears the table so we can't compare "what they clicked" vs what paid out later.
       setWorklogs([]);
     } catch {
       setError("Settlement failed. Please try again.");
