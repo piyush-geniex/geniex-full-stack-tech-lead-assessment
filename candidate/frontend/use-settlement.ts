@@ -3,7 +3,7 @@ import {
   fetchWorklogs,
   runSettlement,
   type WorklogWithAmount,
-} from "../api-client";
+} from "./api-client";
 
 const POLL_INTERVAL_MS = 30_000;
 
