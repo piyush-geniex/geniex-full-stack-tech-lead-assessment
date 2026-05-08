@@ -118,3 +118,57 @@ Can Bob's worklogs be settled through normal operation? No. Every path is blocke
 - The reopen-via-segment path (`api.ts:59`, `db.reopenWorkLog`) flips status to `OPEN` but the Set still skips them.
 
 Recovery needs both a DB write to flip status back to `OPEN` and clearing the in-memory Set, which in practice means a server restart. Then a fresh settlement run prices Bob correctly — but only because nothing partial was recorded in the first place.
+
+---
+
+## Q4 — What Happens With THIS Input?
+
+### Step 1 — The POST
+
+`api.ts:39-65`. The new segment is inserted (via a fresh `pg.Pool` instantiated per request at `api.ts:44-48` — leaks connections, but the insert works). Then `db.reopenWorkLog("WL-002")` (`api.ts:59`) flips status to `OPEN`. `last_settled_at` stays at `'2025-01-31T18:00:00Z'`. WL-002 is now OPEN.
+
+### Step 2 — Review screen
+
+`fetchWorklogs("USR-001", "OPEN")` → `GET /api/worklogs?userId=USR-001&status=OPEN`. `db.getOpenWorkLogsByUser` already filters on `status = 'OPEN'` (`db.ts:22`); the URL's `status` param is re-applied at `api.ts:18` and matches as well. Both **WL-001** and **WL-002** are returned.
+
+### Step 3 — Amounts in the GET handler
+
+- **WL-001:** TS-001 (4×75 = 300) + TS-002 (3.5×75 = 262.50). No adjustments. **$562.50**.
+- **WL-002:** TS-003 (6×75 = 450) + TS-004 (2×75 = 150) + new segment (1.5×75 = 112.50) = $712.50. ADJ-001 = −$150. **$562.50**.
+
+### Step 4 — Render
+
+| WorkLog | Task | Amount |
+|---|---|---|
+| WL-001 | API Integration | $562.50 |
+| WL-002 | Bug Fix Sprint | $562.50 |
+
+`previewTotal` = $1,125.00. Button: "Confirm Settlement — $1,125.00".
+
+### Step 5 — Settlement execution
+
+`runSettlementForUser("USR-001")` re-queries the same way (`getOpenWorkLogsByUser`, `getTimeSegments`, `getAdjustments`, `calculateWorkLogAmount`). Same amounts: WL-001 = $562.50, WL-002 = $562.50, total = **$1,125.00**. `createRemittance("USR-001", 1125)` creates REM-002 (PENDING). Both worklogs are now SETTLED.
+
+### Step 6 — The ledger
+
+- REM-001 (Jan): **$450.00** (COMPLETED)
+- REM-002 (Feb): **$1,125.00** (PENDING)
+- Total paid: **$1,575.00**
+
+What Alice should have been paid in total (all segments at rate, minus adjustments):
+
+- Segments: 300 + 262.50 + 450 + 150 + 112.50 = $1,275.00
+- Adjustments: −$150.00
+- Correct total: **$1,125.00**
+
+Overpayment: **$450.00**.
+
+That $450 is exactly the WL-002 portion already paid in January (TS-003 + TS-004 + ADJ-001 = $450). When `api.ts:59` reopened WL-002, the next settlement recomputed it from scratch — old segments and old adjustment included — and paid for them all over again.
+
+### Step 7 — The silent agreement
+
+Both preview and executed total agree at $1,125.00. The admin reviewed a number that matches what got written. No divergence anywhere on screen.
+
+This is worse than Q2. In Q2 the divergence was at least potentially observable — a careful admin reading the success screen could have noticed. Here both layers compute the same wrong number with the same wrong logic, so there's nothing to notice. The UI is consistent, the totals match, the success screen confirms exactly what was approved, and the bank account is wrong.
+
+The signal the admin loses is the divergence between approved and executed. In this scenario it's a degenerate $0 — and that's exactly what makes the bug invisible from the UI.
