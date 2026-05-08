@@ -1,0 +1,37 @@
+# Solution
+
+## Q1 — The Settlement Contract
+
+### 1. When preview and executed total diverge
+
+The preview is just a snapshot. `useSettlement` polls every 30s (`use-settlement.ts:8,37`); `previewTotal` is reduced from whatever the last poll returned (`use-settlement.ts:64`). Confirm doesn't re-fetch — it POSTs to `/api/settlements/run/:userId` with no body (`api-client.ts:48-56`), and the backend re-reads everything in `runSettlementForUser` (`settlement.ts:25-28`).
+
+Anything written between the last poll and the backend's read causes the two numbers to disagree:
+
+- A new adjustment on a displayed worklog (Q2)
+- A new time segment on a displayed worklog
+- A previously settled worklog reopened by `api.ts:59` after a segment is added (Q4)
+- A concurrent settlement run completing first — execution total is zero
+
+### 2. Success screen shows the server number, silently
+
+`use-settlement.ts:50-53` writes `result.remittance.totalAmount` straight into state, and `SettlementReview.tsx:29` renders it. `previewTotal` is never compared against it. The admin clicks "Confirm Settlement — $50.00" and lands on "$350.00" with no diff and no warning. Same screen shape, different number — easy to miss.
+
+### 3. Retries with no idempotency key
+
+The POST carries only `userId`. The server can't tell a retry from a new request, which produces two ugly cases:
+
+- First run succeeded, response was lost. Retry sees `[]` from `getOpenWorkLogsByUser` and returns `{ message: "No open worklogs..." }`. The frontend then reads `result.remittance.totalAmount` on a payload with no `remittance` field — TypeError. The admin can't tell whether they paid once, twice, or zero times.
+- First run failed mid-loop (Q3). On retry the worklogs are already SETTLED, so `getOpenWorkLogsByUser` also returns `[]` and there's no path back to them.
+
+`settledWorkLogIds` (`settlement.ts:8`) doesn't really help. It's per-process and in-memory, so it doesn't survive restarts or work across replicas. It also blocks recovery — if you reopen a stuck worklog from the Q3 state on the same process, the Set still has the ID and the retry skips it. The check-then-add isn't a lock, so it doesn't even prevent in-process double processing under concurrency.
+
+### 4. What a robust contract looks like
+
+The frontend should send the worklog IDs and amounts the admin actually approved, plus an idempotency key. The backend looks the key up first; if a remittance already exists for it, return that. Otherwise re-fetch, recompute, and reject with `409` if any amount differs from the approved one. On agreement, do the writes in one transaction with `SELECT ... FOR UPDATE` on the worklogs.
+
+Retries reuse the same idempotency key. The in-memory Set goes away. Durable state lives in the DB.
+
+UI: on `409`, reload and re-prompt — don't silently proceed. On success, show approved-vs-executed.
+
+The deeper change underneath this is recording *which* segments and adjustments a remittance settled, at line-item grain, so reopen-and-recompute can exclude them. That's Q5.
