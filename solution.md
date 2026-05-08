@@ -172,3 +172,58 @@ Both preview and executed total agree at $1,125.00. The admin reviewed a number 
 This is worse than Q2. In Q2 the divergence was at least potentially observable — a careful admin reading the success screen could have noticed. Here both layers compute the same wrong number with the same wrong logic, so there's nothing to notice. The UI is consistent, the totals match, the success screen confirms exactly what was approved, and the bank account is wrong.
 
 The signal the admin loses is the divergence between approved and executed. In this scenario it's a degenerate $0 — and that's exactly what makes the bug invisible from the UI.
+
+---
+
+## Q5 — Fix Evaluation
+
+### Fix A — `filterNewSegments`
+
+**1.** `worklog.lastSettledAt = "2025-01-31T18:00:00Z"`. Strict `>`:
+
+- TS-003 (Jan 12) — discarded
+- TS-004 (Jan 13) — discarded
+- New segment (Feb) — kept
+
+`newSegments` = [new segment].
+
+**2.** `filterNewSegments` only filters segments. ADJ-001 (−$150, Jan 30) is still in `adjustments`:
+
+- segments: 1.5 × 75 = $112.50
+- adjustments: −$150
+- WL-002 amount: 112.50 − 150 = **−$37.50**
+
+ADJ-001 was already applied in January (it's part of the $450 net). Applying it again double-deducts. Alice is now underpaid by $150 — Fix A turns a $450 overpayment into a $150 underpayment. Not correct.
+
+**3.** `>` excludes any segment whose `createdAt` exactly equals `lastSettledAt`. The most plausible setup is a segment inserted at the same instant the settlement run records its `last_settled_at` (`settlement.ts:36` calls `new Date().toISOString()`, ms precision). Rare per event, but inevitable at scale.
+
+Financial impact: the segment is permanently invisible to settlement. Never paid. Per occurrence the dollar amount may be small, but the loss is silent — no error, no log, no row that says "we lost this." It just doesn't appear in any remittance.
+
+### Fix B — Pre-flight validation
+
+**4.** Yes, for Q2 specifically. ADJ-004 was added before the click; the pre-flight `fetchWorklogs` sees it, totals diverge by $300, the warning fires, settlement doesn't run.
+
+**5.** The data can still change between the pre-flight call and the backend's `runSettlementForUser`. The window is the post-validation RTT plus the backend's re-query time — small, but not zero. This is a TOCTOU (time-of-check-to-time-of-use) bug. "Small enough to ignore" is the wrong frame for a financial flow: at scale it will hit. The window is open as long as the check and the use are separate operations without a lock.
+
+**6.** Not guaranteed. Both paths read from `db.getTimeSegments` and `db.getAdjustments`, but the math is re-implemented, not shared:
+
+- `api.ts:23-27` inlines the reduce.
+- `settlement.ts:28` calls `calculateWorkLogAmount` from `calculations.ts`.
+
+When both paths see identical data and the math hasn't drifted, they agree. The moment anyone touches one without the other (rounding, fees, caps), pre-flight passes while the executed total disagrees, and Fix B is silently useless.
+
+This is sharper with Fix A applied: settlement filters via `filterNewSegments`, the GET handler does not. Pre-flight compares GET-total to GET-total (both $562.50 for WL-002) and is happy; the actual settlement writes a different number (−$37.50). The two fixes together are incompatible — Fix B verifies a number Fix A's backend then ignores.
+
+### Root cause
+
+**7.** The fundamental flaw is in the data model. The system records that a worklog was settled (`status`, `last_settled_at`), but **not which segments and adjustments were paid**. `remittance_line_items` carries `(remittance_id, work_log_id, amount)` — no link to the underlying ledger entries.
+
+When a worklog is reopened, the only way to ask "what's still owed?" is to recompute from current state and try to subtract the past with a timestamp heuristic. That heuristic is broken in every direction: it doesn't filter adjustments (Fix A's bug), the strict `>` loses boundary records, and any later edit of historical data is silently re-priced.
+
+The structural change:
+
+- **Data model:** record the specific segment IDs and adjustment IDs each remittance settled. Either join tables (`remittance_segments`, `remittance_adjustments`) or a `settled_at_remittance_id` foreign key on the source rows. Optionally make those rows immutable once referenced — corrections become new, signed adjustment entries rather than edits.
+- **Backend:** settlement excludes any segment or adjustment that already has a `settled_at_remittance_id`. No timestamp heuristic. Reopen-and-add is safe because new entries are unsettled by definition.
+- **Frontend:** the review screen shows the per-line breakdown of what's being paid this run — e.g. "WL-002: previously settled $450 in REM-001, new this run: $112.50." The admin sees the basis for the number, not just a recomputed total that conceals what was already paid.
+
+With that in place, no segment or adjustment can ever be double-counted, "settled vs. unsettled" is a property of each ledger entry rather than a derived state of the worklog, and both Fix A and Fix B become unnecessary.
