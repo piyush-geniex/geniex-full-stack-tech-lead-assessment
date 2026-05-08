@@ -72,3 +72,49 @@ Places this could have been caught:
 Not just UX. Q2's specific numbers happen to land in a benign place — ADJ-004 is a corrective reversal, so $350 is arguably "correct" in domain terms. But the mechanism is content-blind. Same path, opposite direction, real harm.
 
 Example: a clean preview shows $1,200 for a freelancer. Between poll and click, another operator inserts a +$50,000 adjustment — fat-fingered the worklog ID. The admin clicks "Confirm Settlement — $1,200.00" and the backend writes a remittance for $51,200.00. Had the admin seen $51,200 on the button, they'd have stopped and traced the typo. Instead the system treats their approval of $1,200 as approval of whatever the DB says when the POST lands.
+
+---
+
+## Q3 — Predict the Failure Mode
+
+### 1. Database state after the throw
+
+The loop in `settlement.ts:20-39` does, per worklog: compute amount, push line item to a local array, then `updateWorkLogStatus(..., "SETTLED", now)` and `settledWorkLogIds.add(...)`. Both worklogs go through this, then `createRemittance` (`settlement.ts:41`) throws.
+
+So:
+
+- WL-003: `SETTLED`, `last_settled_at = <now>`
+- WL-004: `SETTLED`, `last_settled_at = <now>`
+- No remittance, no line items
+- Bob has been paid **$0** even though both worklogs are marked paid
+
+That's what "update status as the first write" gets you when status and the durable record of payment aren't in the same transaction.
+
+### 2. What the admin sees
+
+The handler returns `500`. `api-client.ts:54` throws on `!res.ok`. `use-settlement.ts:57` catches it: `setError("Settlement failed. Please try again.")`, `isSettling = false`. Worklogs are not cleared (only the `try` branch does that at line 56).
+
+The admin is still on the review screen with the same WL-003/WL-004 table and the same $50.00 button, plus a red "Settlement failed. Please try again." banner. Nothing indicates anything was written. The natural next move is exactly what the message asks for: click Confirm again.
+
+### 3. The retry response
+
+`runSettlementForUser` runs again. `getOpenWorkLogsByUser` filters on `status = 'OPEN'`; both worklogs are SETTLED, so it returns `[]`. The early return at `settlement.ts:13-15` fires, the engine returns `null`, and the route hits the `if (!remittance)` branch: `200 { message: "No open worklogs found for this user." }`.
+
+### 4. The frontend on that response
+
+`api-client.ts:54-55` — `res.ok` is true, so no throw; it returns the parsed JSON, which has no `remittance` field. Then `use-settlement.ts:50-53` reads `result.remittance.id` and throws a TypeError. Caught by the same `catch` at line 57, which sets the same generic error. Same screen, same banner, same button. Click again, identical result.
+
+### 5. The compound state
+
+- **DB:** WL-003 and WL-004 SETTLED. No Bob remittance. Bob paid $0.
+- **In-memory:** `settledWorkLogIds = {"WL-003", "WL-004"}`. Never cleared.
+- **This admin's screen:** review with stale worklogs, $50 preview, "Settlement failed" banner — no actionable signal.
+- **A fresh `SettlementReview` for Bob:** `getOpenWorkLogsByUser` returns `[]`, screen shows "No open worklogs to settle." Looks fully settled.
+
+Can Bob's worklogs be settled through normal operation? No. Every path is blocked:
+
+- `getOpenWorkLogsByUser` filters by status.
+- Manually flipping the rows back to `OPEN` doesn't help on this process either — `settledWorkLogIds.has(...)` is checked before any DB read (`settlement.ts:21-23`), and both IDs are in the Set. The "fast-path guard against double-payment" is doing the opposite of what its comment claims: blocking a worklog that was never paid.
+- The reopen-via-segment path (`api.ts:59`, `db.reopenWorkLog`) flips status to `OPEN` but the Set still skips them.
+
+Recovery needs both a DB write to flip status back to `OPEN` and clearing the in-memory Set, which in practice means a server restart. Then a fresh settlement run prices Bob correctly — but only because nothing partial was recorded in the first place.
