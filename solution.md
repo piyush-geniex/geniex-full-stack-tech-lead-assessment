@@ -35,3 +35,40 @@ Retries reuse the same idempotency key. The in-memory Set goes away. Durable sta
 UI: on `409`, reload and re-prompt — don't silently proceed. On success, show approved-vs-executed.
 
 The deeper change underneath this is recording *which* segments and adjustments a remittance settled, at line-item grain, so reopen-and-recompute can exclude them. That's Q5.
+
+---
+
+## Q2 — Trace the State
+
+### 1. Local state at click time
+
+The poll hasn't fired since ADJ-004 was inserted, so the hook still has the previous snapshot:
+
+- WL-003: $250 segments + (−$500 adjustment) = **−$250**
+- WL-004: $300 segments, no adjustments = **$300**
+
+`previewTotal` = $50 (`use-settlement.ts:64`). The button still reads "Confirm Settlement — $50.00".
+
+### 2. What the backend computes
+
+`runSettlementForUser("USR-002")` re-reads everything. WL-003's adjustments now include both ADJ-002 (−$500) and ADJ-004 (+$300):
+
+- WL-003: 250 + (−500 + 300) = **$50**
+- WL-004: **$300**
+- Remittance total: **$350**
+
+### 3. What the admin sees, and where this could have been caught
+
+The success screen renders `result.remittance.totalAmount` (`use-settlement.ts:51`, `SettlementReview.tsx:29`) — **$350.00** — for an admin who approved $50.00. No comparison, no warning.
+
+Places this could have been caught:
+
+- After `runSettlement`, compare `result.remittance.totalAmount` to `previewTotal` and warn on mismatch. Both values are in the hook.
+- The success screen could show approved-vs-executed.
+- The POST could carry the worklog IDs and the amounts the admin approved, and the server could reject with `409` on mismatch. Right now the body is empty.
+
+### 4. UX problem, or actual harm?
+
+Not just UX. Q2's specific numbers happen to land in a benign place — ADJ-004 is a corrective reversal, so $350 is arguably "correct" in domain terms. But the mechanism is content-blind. Same path, opposite direction, real harm.
+
+Example: a clean preview shows $1,200 for a freelancer. Between poll and click, another operator inserts a +$50,000 adjustment — fat-fingered the worklog ID. The admin clicks "Confirm Settlement — $1,200.00" and the backend writes a remittance for $51,200.00. Had the admin seen $51,200 on the button, they'd have stopped and traced the typo. Instead the system treats their approval of $1,200 as approval of whatever the DB says when the POST lands.
